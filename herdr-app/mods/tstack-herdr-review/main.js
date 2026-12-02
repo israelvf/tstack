@@ -9,8 +9,14 @@ const EMPTY_LOG = "No review messages yet. Use sol-loop or council to start a lo
 const DEFAULT_LOG = () => `${home()}/.local/state/tstack-herdr/messages.jsonl`;
 const ROLES_PATH = () => `${home()}/.config/tstack-herdr/roles.json`;
 
-function parseLog(raw) {
-  const messages = [], deliveries = new Map(), reads = new Map(), ends = new Map();
+function freshLog() {
+  return { messages: [], deliveries: new Map(), reads: new Map(), ends: new Map() };
+}
+
+// Parses `raw` into `into` (a new log by default) and returns it; the messages array is replaced, never edited,
+// so anything cached on it (the task list) is dropped exactly when new messages arrive.
+function parseLog(raw, into = freshLog()) {
+  const { deliveries, reads, ends } = into, messages = [...into.messages];
   for (const line of String(raw ?? "").split("\n")) {
     if (!line.trim()) continue;
     try {
@@ -35,7 +41,28 @@ function parseLog(raw) {
         && Array.isArray(item.criteria) && Array.isArray(item.evidence)) messages.push(item);
     } catch { /* Ignore a truncated trailing line or a malformed record. */ }
   }
-  return { messages: messages.slice(-LIMIT_MESSAGES), deliveries, reads, ends };
+  into.messages = messages.slice(-LIMIT_MESSAGES);
+  return into;
+}
+
+const utf8Len = (text) => {
+  let n = 0;
+  for (const char of text) { const code = char.codePointAt(0); n += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4; }
+  return n;
+};
+
+// Feeds a chunk of `bytes` bytes, read from the file at the offset the previous call returned, into `log`.
+// Only whole lines are consumed: a line still being written stays for the next read. `consumed` is how many bytes
+// were used, or null when the chunk cannot be trusted (a multi-byte character cut in two) and the log must be reread.
+// `dropFirst` skips the partial first line of a read that started in the middle of the file.
+function ingest(log, text, bytes, dropFirst = false) {
+  const end = text.lastIndexOf("\n") + 1;
+  if (!end) return { consumed: 0, changed: false, dropFirst };
+  const partial = text.slice(end);
+  if (partial.includes("\uFFFD")) return { consumed: null, changed: false, dropFirst };
+  const complete = dropFirst ? text.slice(text.indexOf("\n") + 1, end) : text.slice(0, end);
+  parseLog(complete, log);
+  return { consumed: bytes - utf8Len(partial), changed: complete.trim() !== "", dropFirst: false };
 }
 
 // Always 24-hour, whatever the system locale says.
@@ -547,7 +574,10 @@ export default class TStackReviews extends View {
   // The older "colors" block (sol, opus, gemini, implementer) is still honored.
   async loadColors() {
     try {
-      const roles = JSON.parse((await readTextFile(ROLES_PATH())) ?? "{}");
+      const text = (await readTextFile(ROLES_PATH())) ?? "{}";
+      if (text === this.rolesText) return;
+      this.rolesText = text;
+      const roles = JSON.parse(text);
       const object = (value) => (value && typeof value === "object" && !Array.isArray(value) ? value : {});
       this.colors = object(roles.colors);
       this.agents = object(roles.agents);
@@ -563,7 +593,7 @@ export default class TStackReviews extends View {
 
   trackContext() {
     const live = new Map(agents().map((agent) => [agent.address, agent]));
-    for (const task of tasks(this.messages)) {
+    for (const task of this.taskList()) {
       const logged = this.loggedContext(task);
       if (logged) this.context.set(task.id, logged);
       const sessions = [task.originSession, ...task.sessions];
@@ -577,28 +607,78 @@ export default class TStackReviews extends View {
     }
   }
 
+  // tasks() is costly in the mod runtime and render runs it several times; compute once per log change,
+  // or the runtime interrupts the render ("This view could not be re-rendered").
+  taskList() {
+    if (this.taskCache?.source !== this.messages) this.taskCache = { source: this.messages, list: tasks(this.messages) };
+    return this.taskCache.list;
+  }
+
+  // Reads only what was appended since the last refresh (one `stat`, and a read of the new bytes when there are any).
+  // The first read, and any read after the file shrank, starts again from the last LIMIT_BYTES.
+  async readNew() {
+    const stat = await exec("stat", ["-c", "%s", "--", this.path], { timeout: 3000 }).catch(() => ({ code: 1 }));
+    const size = stat.code === 0 ? Number(stat.stdout.trim()) : NaN;
+    if (!Number.isFinite(size)) { // no log (yet): show it empty
+      if (this.offset !== undefined) this.version = (this.version ?? 0) + 1;
+      this.log = freshLog(); this.offset = undefined;
+      return this.adopt();
+    }
+    if (this.offset === undefined || size < this.offset) {
+      this.log = freshLog();
+      this.offset = Math.max(0, size - Number(LIMIT_BYTES));
+      this.dropFirst = this.offset > 0;
+      this.version = (this.version ?? 0) + 1;
+    }
+    if (size > this.offset) {
+      const chunk = await exec("sh", ["-c", 'tail -c +"$1" -- "$2" | head -c "$3"', "sh", String(this.offset + 1), this.path, String(size - this.offset)], { timeout: 5000 });
+      if (chunk.code !== 0) throw new Error("could not read the local log");
+      const result = ingest(this.log, chunk.stdout, size - this.offset, this.dropFirst);
+      this.dropFirst = result.dropFirst;
+      if (result.consumed === null) this.offset = undefined; // reread from scratch on the next refresh
+      else this.offset += result.consumed;
+      if (result.changed) this.version = (this.version ?? 0) + 1;
+    }
+    this.adopt();
+  }
+
+  adopt() {
+    this.messages = this.log.messages;
+    this.deliveries = this.log.deliveries;
+    this.reads = this.log.reads;
+    this.ends = this.log.ends;
+  }
+
   async refresh(cx) {
     if (this.loading) return;
     this.loading = true;
     try {
-      const read = await exec("tail", ["-c", LIMIT_BYTES, this.path], { timeout: 5000 });
-      const raw = read.code === 0 ? read.stdout : await readTextFile(this.path);
-      const parsed = parseLog(raw);
-      this.messages = parsed.messages;
-      this.deliveries = parsed.deliveries;
-      this.reads = parsed.reads;
-      this.ends = parsed.ends;
+      await this.readNew();
+      const parsed = { messages: this.messages, ends: this.ends };
+      // Each check spawns realpath/test processes, so a record is checked once and all of them again once a minute;
+      // the click checks again anyway.
+      const now = Date.now();
+      if (now - (this.checkedAt ?? 0) > 60000) { this.checkedAt = now; this.checked = new Map(); }
       const resumable = new Set();
-      for (const [key, end] of parsed.ends) if (await this.checkedFolder(end)) resumable.add(key);
+      for (const [key, end] of parsed.ends) {
+        if (!this.checked.has(end.event_id)) this.checked.set(end.event_id, Boolean(await this.checkedFolder(end)));
+        if (this.checked.get(end.event_id)) resumable.add(key);
+      }
       this.resumable = resumable;
       await this.loadColors();
       try { this.trackContext(); } catch { /* Context is best effort. */ }
       this.status = parsed.messages.length ? "" : EMPTY_LOG;
+      // Redraw only when something on screen can differ.
+      const print = [this.version, this.status, [...resumable].join(), JSON.stringify([...this.context]),
+        terminals().map((terminal) => `${terminal.address}:${terminal.state ?? "live"}`).join()].join("|");
+      this.changed = print !== this.lastPrint;
+      this.lastPrint = print;
     } catch (error) {
       this.status = `Could not read the local log: ${String(error?.message ?? error)}`;
     } finally {
       this.loading = false;
-      cx.notify();
+      if (this.changed !== false) cx.notify();
+      this.changed = undefined;
     }
   }
 
@@ -700,7 +780,7 @@ export default class TStackReviews extends View {
   }
 
   listView(t) {
-    const entries = dated(tasks(this.messages));
+    const entries = dated(this.taskList());
     const rows = entries.flatMap((entry, index) => {
       if (entry.day) {
         // Full width, like the borders between tasks; the date sits in the middle.
@@ -726,7 +806,7 @@ export default class TStackReviews extends View {
     const right = message.source_session === task.originSession; // the coordinator who started the task
     const tick = receipt(task, message, this.deliveries, this.reads);
     const open = this.expanded.has(message.event_id);
-    const summary = summarize(message);
+    const summary = (this.summaries ??= new WeakMap()).get(message) ?? (this.summaries.set(message, summarize(message)), this.summaries.get(message));
     const tickColor = tick.state === "read" ? "#34b7f1" : tick.state === "blocked" ? "#ef4444" : t.dim;
     const openSource = () => run("terminal.peek", { terminal: message.source_session });
     const endKey = `${task.id}:${message.source_session}`;
@@ -738,7 +818,7 @@ export default class TStackReviews extends View {
         .when(Boolean(identity.harness) && identity.harness !== name, (el) => el.child(div().text_size(10.5).text_color(t.dim).child(identity.harness))))
       .child(v_flex().w_full().gap(3).children(summary.split("\n").map((line) => div().w_full().text_size(13.5).text_color(t.foreground).child(line))))
       .when(open, (el) => el.child(v_flex().w_full().gap(6).pt(6).mt(2).border_t(1).border_color(mix(accent, t.background, 0.4))
-        .child(TextView.markdown(`review-${message.event_id}`, prettify(message.text, task)).selectable(true).on_link_click((url) => this.openLink(url)))))
+        .child(TextView.markdown(`review-${message.event_id}`, (this.pretty ??= new WeakMap()).get(message) ?? (this.pretty.set(message, prettify(message.text, task)), this.pretty.get(message))).selectable(true).on_link_click((url) => this.openLink(url)))))
       .child(div().text_size(11).text_color(t.accent).cursor_pointer()
         .on_click((_event, cx) => {
           if (open) this.expanded.delete(message.event_id); else this.expanded.add(message.event_id);
@@ -789,10 +869,10 @@ export default class TStackReviews extends View {
   render() {
     const t = theme();
     const live = new Set(terminals().filter((terminal) => (terminal.state ?? "live") === "live").map((terminal) => terminal.address));
-    const task = this.selected ? tasks(this.messages).find((item) => item.id === this.selected) : null;
+    const task = this.selected ? this.taskList().find((item) => item.id === this.selected) : null;
     // The task list starts with a date divider, which already separates it from the bar; a border as well would
     // draw two lines in a row. The conversation, and the list when it is empty, keep the border.
-    const bar = Boolean(task) || tasks(this.messages).length === 0;
+    const bar = Boolean(task) || this.taskList().length === 0;
     return v_flex().id("tstack-herdr-review").size_full().min_w(0).min_h(0).bg(t.background).text_color(t.foreground)
       .child(h_flex().w_full().px(16).py(12).gap(12).items_center().when(bar, (el) => el.border_b(1).border_color(t.border))
         .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(14).child("Reviews"))
@@ -802,4 +882,4 @@ export default class TStackReviews extends View {
   }
 }
 
-export { parseLog, tasks, receipt, prettify, dated, summarize, safeResume, identityOf, identityFrom, normalizeModel, statusOf };
+export { freshLog, ingest, utf8Len, parseLog, tasks, receipt, prettify, dated, summarize, safeResume, identityOf, identityFrom, normalizeModel, statusOf };
