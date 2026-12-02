@@ -71,6 +71,23 @@ The executor logs the brief before it runs, then the delivery, each review as it
 reply bubble and a resume record. Round 2 onward continues each member's session
 automatically. Do not edit the snapshot while a round runs.
 
+Brief rules (the executor already tells the reviewer it is read-only, that reading is always
+allowed, which plain shell reads it may run, that the snapshot has no `.git`, and how to answer;
+do not repeat or contradict it):
+
+- Say what the reviewer can do, never what it cannot. Do not write "do not use the shell",
+  "do not run commands" or "read-only, no tools": a reviewer reads that as a ban on reading
+  files and may refuse to start. Do not mention git commands either: the snapshot has none.
+- Name the files to open first, relative to the snapshot (for example `scripts/foo.py`,
+  `tests/test_foo.py`), and say what each one is for.
+- Paste the diff in the brief (round 1 too when the change is small enough to read at a
+  glance; otherwise the changed file list plus the diff of the risky parts). The reviewer cannot
+  run `git diff`.
+- Give evidence as plain text: commands you ran and their short results, not raw output.
+- If a member answers that it could not read files, or ends without a review after a refused
+  action, suspect the brief first: fix the wording and run that member again as a new round
+  before treating it as unavailable.
+
 Read each `result-<agent>.json`; its `status` is what counts. Only `reviewed` is a review.
 `unavailable`, `timeout`, `tampered`, `unverified`, `agent_error`, `incomplete`,
 `refused_action` and `no_review` are not approvals and are reported by name (see

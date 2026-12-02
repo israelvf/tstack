@@ -66,6 +66,36 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(acp.decide_permission("", "execute", self.OPTIONS, {**raw, "server": "other"})[0]["optionId"], "r")
         self.assertEqual(acp.decide_permission("", "execute", self.OPTIONS, {"command": "tstack-review submit_review"})[0]["optionId"], "r")
 
+    ROOT = "/home/x/snap"
+
+    def shell(self, command, raw=None):
+        raw = raw if raw is not None else {"command": command}
+        return acp.decide_permission(command, "execute", self.OPTIONS, raw, self.ROOT)[0]["optionId"]
+
+    def test_plain_shell_reads_inside_the_snapshot_are_allowed_once(self):
+        for command in ("cat a.py", "rg -n 'foo$' scripts | head -20", "sed -n '1,210p' main.js", "sed -n '5,$p' f", "ls -la",
+                        "find . -name '*.py'", 'grep -rn "foo|bar" .', "head -c 100 f; wc -l f", "cat /home/x/snap/a.py",
+                        "tail -n 20 f && ls", "rg --files -g '*.md' | head"):
+            self.assertEqual(self.shell(command), "a", command)
+
+    def test_anything_beyond_a_plain_read_is_rejected(self):
+        for command in ("git diff", "rg x | xargs rm", "cat a > b", "cat a >> b", "cat ~/.ssh/id_rsa", "cat /etc/passwd", "cat ../x",
+                        "find . -exec rm {} +", "find . -delete", "sed -i s/a/b/ f", "sed -n 'w x' f", "sed -n '1p;w x' f", "cat $(ls)",
+                        "cat `ls`", 'cat "$HOME/x"', "rg --pre ./x foo", "rg --pre=/x foo", "rg -z foo", "tail -f log", "echo hi",
+                        "bash -c 'ls'", "ls &", "ls || true", "ls |", "cat a\nrm b", "cat a # c", "FOO=1 cat a", "/bin/cat a",
+                        "file -C x", "cat (a)", "echo hi > pwned2.txt", "ls; rm x"):
+            self.assertEqual(self.shell(command), "r", repr(command))
+
+    def test_a_shell_wrapper_is_read_through_and_unknown_shapes_are_refused(self):
+        self.assertEqual(self.shell("", {"command": ["/bin/bash", "-lc", "ls -la"]}), "a")
+        self.assertEqual(self.shell("", {"command": ["/bin/bash", "-lc", "ls -la; rm x"]}), "r")
+        self.assertEqual(self.shell("", {"command": ["cat", "a.py"]}), "a")
+        self.assertEqual(self.shell("", {"cmd": "cat a.py"}), "r")  # no command field and no title: nothing to read
+        self.assertEqual(acp.decide_permission("cat a.py", "execute", self.OPTIONS, None, None)[0]["optionId"], "r")  # no root
+
+    def test_shell_reads_only_count_for_execute(self):
+        self.assertEqual(acp.decide_permission("cat a.py", "edit", self.OPTIONS, {"command": "cat a.py"}, self.ROOT)[0]["optionId"], "r")
+
     def test_no_reject_option_means_cancel(self):
         chosen, _ = acp.decide_permission("Edit x", "edit", [{"optionId": "a", "kind": "allow_once"}])
         self.assertIsNone(chosen)

@@ -64,8 +64,9 @@ launch, no `hc send`, no screen to read and no folder-trust dialog. Reviewers ar
 
 What the executor enforces itself, instead of trusting the model: the snapshot must be
 read-only everywhere and unchanged afterwards; the read-only mode and model must be
-confirmed by the agent before any prompt; only reads and its own `submit_review` tool are
-allowed (anything else is rejected, never "always"); Codex and Claude run with a private
+confirmed by the agent before any prompt; only reads, plain shell reads inside the snapshot (`cat`, `head`, `tail`, `nl`, `wc`, `ls`, `stat`, `file`,
+`find` without -exec/-delete, `rg`, `grep`, `sed -n 'N,Mp'`, joined only by `|`, `;` or `&&`, with no redirects, `$`,
+backticks, `~` or `..`) and its own `submit_review` tool are allowed (anything else is rejected, never "always"); Codex and Claude run with a private
 config folder that holds only the login, so your MCP servers, skills and instruction
 files do not reach the reviewer (OpenCode and Antigravity get the same: their own
 config, data and state folders); and the agent's processes are ended afterwards. The

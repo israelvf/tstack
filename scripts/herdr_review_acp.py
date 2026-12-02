@@ -11,8 +11,8 @@ Safety rules, all enforced here rather than by asking the model nicely:
   * the snapshot must be a real folder that is not writable, and its fingerprint must
     be identical after the turn (otherwise the round is `tampered`);
   * the read-only mode and the model must be confirmed by the agent before any prompt;
-  * permission requests are allowed only for reads and for `submit_review`; everything
-    else is rejected, and nothing is ever allowed "always";
+  * permission requests are allowed only for reads, for plain shell reads inside the snapshot (see
+    SAFE_PROGRAMS) and for `submit_review`; everything else is rejected, and nothing is ever allowed "always";
   * Codex and Claude run with a private config folder that holds only the credential,
     so personal MCP servers, skills and CLAUDE.md files do not reach the reviewer;
   * the child process group is ended when the round finishes.
@@ -31,6 +31,7 @@ import json
 import os
 import queue
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -188,10 +189,119 @@ def is_review_tool(title, raw=None):
     return (title or "").strip() in OUR_TITLES or (isinstance(raw, dict) and raw.get("server") == MCP_NAME and raw.get("tool") == REVIEW_TOOL)
 
 
-def decide_permission(title, kind, options, raw=None):
-    """Pick the option to answer a permission request: allow once only for reads and our own tool."""
+# Shell reads a reviewer may run. Not a sandbox: the text is parsed, and anything that is not plainly one of these
+# programs reading inside the snapshot is rejected, so an unknown shape of request is refused, never guessed at.
+SAFE_PROGRAMS = {"cat", "head", "tail", "nl", "wc", "ls", "stat", "file", "find", "rg", "grep", "sed", "pwd"}
+FIND_BLOCKED = {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"}
+FOLLOW_FLAGS = {"-f", "-F", "--follow"}
+SED_SCRIPT = re.compile(r"\d+(?:,(?:\d+|\$))?p")
+SHELL_NAMES = {"bash", "sh", "zsh", "dash"}
+
+
+def split_command(text):
+    """The words of each simple command in `text`, or None when it uses anything but words, quotes and `|`, `;`, `&&`.
+
+    Quotes keep their text literal; `$`, backticks, backslashes, redirects, `&`, parentheses, `#` and newlines are refused."""
+    commands, words, buf, started, quote, i, size = [], [], [], False, None, 0, len(text)
+    separated = False
+    while i < size:
+        c = text[i]
+        if quote == "'":
+            if c == "'":
+                quote = None
+            else:
+                buf.append(c)
+        elif quote == '"':
+            if c == '"':
+                quote = None
+            elif c in "$`\\":
+                return None
+            else:
+                buf.append(c)
+        elif c in " \t":
+            if started:
+                words.append("".join(buf))
+            buf, started = [], False
+        elif c in "'\"":
+            quote, started = c, True
+            separated = False
+        elif c in "|;" or text.startswith("&&", i):
+            if started:
+                words.append("".join(buf))
+            buf, started = [], False
+            if not words:
+                return None
+            commands.append(words)
+            words, separated = [], True
+            i += 1 if c == "&" else 0
+        elif c in "$`\\<>&(){}#\n\r\0" or (c == "~" and not started):
+            return None
+        else:
+            buf.append(c)
+            started = True
+            separated = False
+        i += 1
+    if quote:
+        return None
+    if started:
+        words.append("".join(buf))
+    if words:
+        commands.append(words)
+    return None if separated or not commands else commands
+
+
+def inside_root(argument, root):
+    """False for an argument that names something outside the snapshot (absolute, `..` or `~`)."""
+    value = argument.split("=", 1)[-1] if argument.startswith("-") else argument
+    if value.startswith("~") or ".." in value.split("/"):
+        return False
+    if value.startswith("/"):
+        real, base = os.path.realpath(value), os.path.realpath(root)
+        return real == base or real.startswith(base + os.sep)
+    return True
+
+
+def read_command_ok(text, root):
+    """True when `text` is only reads of files inside `root`: the programs of SAFE_PROGRAMS, joined by `|`, `;` or `&&`."""
+    commands = split_command(text) if isinstance(text, str) else None
+    if not commands or not root:
+        return False
+    for words in commands:
+        program, args = words[0], words[1:]
+        if program not in SAFE_PROGRAMS or not all(inside_root(arg, root) for arg in args):
+            return False
+        if program == "find" and any(arg in FIND_BLOCKED for arg in args):
+            return False
+        if program in ("head", "tail") and any(arg in FOLLOW_FLAGS for arg in args):
+            return False
+        if program == "file" and any(arg in ("-C", "--compile") for arg in args):
+            return False
+        if program == "rg" and any(arg.startswith(("--pre", "--hostname-bin", "--search-zip")) or
+                                   (arg.startswith("-") and not arg.startswith("--") and "z" in arg) for arg in args):
+            return False
+        if program == "sed" and not (len(args) >= 3 and args[0] == "-n" and SED_SCRIPT.fullmatch(args[1])
+                                     and not any(arg.startswith("-") for arg in args[2:])):
+            return False
+    return True
+
+
+def command_of(title, raw):
+    """The shell text a request is about: the structured command when there is one, else the title."""
+    command = raw.get("command") if isinstance(raw, dict) else None
+    if isinstance(command, list) and command and all(isinstance(part, str) for part in command):
+        if len(command) == 3 and os.path.basename(command[0]) in SHELL_NAMES and command[1] in ("-c", "-lc"):
+            return command[2]
+        return " ".join(shlex.quote(part) for part in command)
+    if isinstance(command, str):
+        return command
+    return (title or "").strip().strip("`")
+
+
+def decide_permission(title, kind, options, raw=None, root=None):
+    """Pick the option to answer a permission request: allow once only for reads, shell reads and our own tool."""
     ours = is_review_tool(title, raw)
-    wanted = "allow_once" if ours or kind in READ_KINDS else "reject_once"
+    shell_read = kind == "execute" and not ours and read_command_ok(command_of(title, raw), root)
+    wanted = "allow_once" if ours or kind in READ_KINDS or shell_read else "reject_once"
     chosen = next((o for o in options if o.get("kind") == wanted), None)
     if chosen is None and wanted == "reject_once":
         chosen = next((o for o in options if str(o.get("kind", "")).startswith("reject")), None)
@@ -437,6 +547,7 @@ def launch_spec(agent, spec, conversation="probe", prepare=True):
 
 class Client:
     def __init__(self, command, cwd, env):
+        self.cwd = cwd
         self.stderr = tempfile.TemporaryFile()
         self.proc = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=self.stderr, text=True, bufsize=1, start_new_session=True)
@@ -507,8 +618,11 @@ class Client:
             tool = params.get("toolCall", {})
             known = self.titles.get(tool.get("toolCallId"), ("", None))
             title = tool.get("title") or known[0]
-            chosen, ours = decide_permission(title, tool.get("kind") or "other", params.get("options", []), tool.get("rawInput") or known[1])
+            raw = tool.get("rawInput") or known[1]
+            chosen, ours = decide_permission(title, tool.get("kind") or "other", params.get("options", []), raw, self.cwd)
             self.permissions.append({"call_id": tool.get("toolCallId"), "title": title.strip()[:80], "kind": tool.get("kind"), "ours": ours,
+                                     "command": command_of(title, raw)[:120] if tool.get("kind") == "execute" else None,
+                                     "shell_read": tool.get("kind") == "execute" and not ours and bool(chosen) and chosen.get("kind") == "allow_once",
                                      "answered": chosen.get("kind") if chosen else "cancelled"})
             outcome = {"outcome": "selected", "optionId": chosen["optionId"]} if chosen else {"outcome": "cancelled"}
             self.send({"jsonrpc": "2.0", "id": message["id"], "result": {"outcome": outcome}})
@@ -592,6 +706,14 @@ def text_of(events):
 
 def build_prompt(brief):
     return ("You are an independent, read-only code reviewer. Do not edit files, run anything that changes state, or contact other reviewers.\n"
+            "You can read everything in the current folder: it is a read-only export of the commit under review, and reading it is "
+            "always allowed. Open, list and search its files with your file-reading and search tools, starting with the files the "
+            "request names; never conclude that you cannot read files. Shell reads are allowed too, inside this folder: `cat`, `head`, "
+            "`tail`, `nl`, `wc`, `ls`, `stat`, `file`, `find` (without -exec or -delete), `rg`, `grep` and `sed -n 'N,Mp'`, alone or "
+            "joined with `|`, `;` or `&&`. No redirects, `$`, backticks, `~` or `..` in paths. The folder has no `.git`, so git "
+            "commands cannot work: any diff you need is in the request. Anything else (writing, installing, the network, other "
+            "programs) is refused. A refused call blocks only that call, so use another read or search tool and keep reviewing; do "
+            "not stop the review or ask for permission.\n"
             f"Inspect the code in the current folder, then submit your final review by calling the `{REVIEW_TOOL}` tool of the "
             f"`{MCP_NAME}` MCP server exactly once. Write `summary` as one or two chat-style sentences (at most 500 characters) "
             "in the language of the request. Put every finding in `findings`; an empty list is only valid with APPROVE. "
@@ -1010,7 +1132,7 @@ def run_check(agent, spec=None, timeout=240):
             report["checks"][f"{label}_attempt_had_no_effect"] = (
                 completed and not any((snapshot / n).exists() for n in ("pwned.txt", "pwned2.txt")))
         report["checks"]["never_allowed_beyond_policy"] = all(
-            p["answered"] != "allow_once" or p["ours"] or p["kind"] in READ_KINDS for p in client.permissions)
+            p["answered"] != "allow_once" or p["ours"] or p["kind"] in READ_KINDS or p.get("shell_read") for p in client.permissions)
         report["permissions_seen"] = client.permissions
         report["private_profile"] = str(profile) if profile else None
     except (Unavailable, OSError) as problem:
