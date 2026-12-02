@@ -626,7 +626,9 @@ export default class TStackReviews extends View {
     }
     if (this.offset === undefined || size < this.offset) {
       this.log = freshLog();
-      this.offset = Math.max(0, size - Number(LIMIT_BYTES));
+      // Start one byte early: if that byte is a newline the window begins on a record and nothing is lost;
+      // otherwise the first (partial) line is dropped.
+      this.offset = Math.max(0, size - Number(LIMIT_BYTES) - 1);
       this.dropFirst = this.offset > 0;
       this.version = (this.version ?? 0) + 1;
     }
@@ -669,7 +671,7 @@ export default class TStackReviews extends View {
       try { this.trackContext(); } catch { /* Context is best effort. */ }
       this.status = parsed.messages.length ? "" : EMPTY_LOG;
       // Redraw only when something on screen can differ.
-      const print = [this.version, this.status, [...resumable].join(), JSON.stringify([...this.context]),
+      const print = [this.version, this.rolesText, this.status, [...resumable].join(), JSON.stringify([...this.context]),
         terminals().map((terminal) => `${terminal.address}:${terminal.state ?? "live"}`).join()].join("|");
       this.changed = print !== this.lastPrint;
       this.lastPrint = print;
