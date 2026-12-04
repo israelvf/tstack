@@ -74,7 +74,7 @@ function ingest(log, text, bytes, dropFirst = false) {
 const SNAP_PX = 4;
 
 function newScroll() {
-  return { off: 0, contentH: 0, viewH: 0, seenFor: null, seenCount: 0 };
+  return { off: 0, contentH: 0, viewH: 0, seenFor: null, seen: new Set() };
 }
 
 function scrollClamp(scroll) {
@@ -98,17 +98,19 @@ function scrollView(scroll, height) {
   scrollClamp(scroll);
 }
 
-// Called while drawing a conversation: a different task starts at the bottom with nothing unseen; at the bottom
-// everything counts as seen. Returns how many messages arrived while the reader was further up.
-function scrollSeen(scroll, taskId, count) {
-  if (scroll.seenFor !== taskId) Object.assign(scroll, { off: 0, contentH: 0, seenFor: taskId, seenCount: count });
-  if (scroll.off === 0) scroll.seenCount = count;
-  return Math.max(0, count - scroll.seenCount);
+// Called while drawing a conversation with the event IDs of its messages: a different task starts at the bottom with
+// nothing unseen; at the bottom everything counts as seen. Returns how many messages arrived while the reader was
+// further up. They are counted by identity, not by number: the panel keeps only the last LIMIT_MESSAGES records across all
+// tasks, so a full window can swap an old message for a new one without the count ever changing.
+function scrollSeen(scroll, taskId, ids) {
+  if (scroll.seenFor !== taskId) Object.assign(scroll, { off: 0, contentH: 0, seenFor: taskId, seen: new Set(ids) });
+  if (scroll.off === 0) scroll.seen = new Set(ids);
+  return ids.filter((id) => !scroll.seen.has(id)).length;
 }
 
-function scrollLatest(scroll, count) {
+function scrollLatest(scroll, ids) {
   scroll.off = 0;
-  scroll.seenCount = count;
+  scroll.seen = new Set(ids);
 }
 
 // Always 24-hour, whatever the system locale says.
@@ -896,7 +898,8 @@ export default class TStackReviews extends View {
       }
       rows.push(this.bubble(task, message, t, live.has(message.source_session)));
     }
-    const unseen = scrollSeen(this.scroll, task.id, task.messages.length);
+    const messageIds = task.messages.map((message) => message.event_id);
+    const unseen = scrollSeen(this.scroll, task.id, messageIds);
     const meta = [where ? `${where.spaceName} › ${where.tabName}` : null, `${task.repo} @ ${task.head.slice(0, 7)}`].filter(Boolean).join("  ·  ");
     return v_flex().flex_1().min_h(0).min_w(0).child(
       // No bottom border: the first round divider right below already separates the header from the chat.
@@ -913,12 +916,12 @@ export default class TStackReviews extends View {
           .when(Boolean(task.status.label), (el) => el.child(this.statusChip(task.status, t)))
           .when(Boolean(where), (el) => el.child(div().text_size(10.5).text_color(t.accent).cursor_pointer()
             .on_click(() => run("tab.select", { id: where.tab })).child("Go to tab ↗")))))
-      .child(this.conversationScroll(rows, unseen, task.messages.length, t));
+      .child(this.conversationScroll(rows, unseen, messageIds, t));
   }
 
   // The messages, anchored to the bottom and moved by `scroll.off` (the same approach as the Chat mod). A short
   // conversation sits at the top; one that overflows opens at, and follows, the newest message.
-  conversationScroll(rows, unseen, count, t) {
+  conversationScroll(rows, unseen, messageIds, t) {
     const { scroll } = this;
     const fits = scroll.contentH <= scroll.viewH;
     const content = v_flex().id("review-content").absolute().left(0).right(0).gap(10).py(12)
@@ -931,7 +934,7 @@ export default class TStackReviews extends View {
     if (unseen > 0 && scroll.off > 0) {
       view.child(div().id("review-latest").absolute().bottom(12).right(16).px(12).py(6).rounded(14).cursor_pointer()
         .bg(t.raised).border(1).border_color(t.accent).text_size(12).font_semibold().text_color(t.accent)
-        .on_click((_event, cx) => { scrollLatest(scroll, count); cx.notify(); })
+        .on_click((_event, cx) => { scrollLatest(scroll, messageIds); cx.notify(); })
         .child(`↓ ${unseen} new message${unseen === 1 ? "" : "s"}`));
     }
     return view;
