@@ -65,6 +65,52 @@ function ingest(log, text, bytes, dropFirst = false) {
   return { consumed: bytes - utf8Len(partial), changed: complete.trim() !== "", dropFirst: false };
 }
 
+// ---- Conversation scroll ---------------------------------------------------------
+// The runtime cannot report where a plain scroll area is, so the conversation keeps its own position: `off` is the
+// distance from the newest message (0 = at the bottom, following it). Bottom-anchored content that grows while `off`
+// is 0 simply shows the new message; while the reader is further up, `off` grows by the same amount so what is on
+// screen stays put, and the messages that arrived meanwhile are counted for the "new messages" button.
+
+const SNAP_PX = 4;
+
+function newScroll() {
+  return { off: 0, contentH: 0, viewH: 0, seenFor: null, seenCount: 0 };
+}
+
+function scrollClamp(scroll) {
+  scroll.off = Math.max(0, Math.min(scroll.off, Math.max(0, scroll.contentH - scroll.viewH)));
+  if (scroll.off <= SNAP_PX) scroll.off = 0; // a few pixels from the end counts as the end, so it keeps following
+}
+
+function scrollWheel(scroll, deltaY) {
+  scroll.off += deltaY;
+  scrollClamp(scroll);
+}
+
+function scrollContent(scroll, height) {
+  if (scroll.off > 0 && scroll.contentH > 0) scroll.off += height - scroll.contentH;
+  scroll.contentH = height;
+  scrollClamp(scroll);
+}
+
+function scrollView(scroll, height) {
+  scroll.viewH = height;
+  scrollClamp(scroll);
+}
+
+// Called while drawing a conversation: a different task starts at the bottom with nothing unseen; at the bottom
+// everything counts as seen. Returns how many messages arrived while the reader was further up.
+function scrollSeen(scroll, taskId, count) {
+  if (scroll.seenFor !== taskId) Object.assign(scroll, { off: 0, contentH: 0, seenFor: taskId, seenCount: count });
+  if (scroll.off === 0) scroll.seenCount = count;
+  return Math.max(0, count - scroll.seenCount);
+}
+
+function scrollLatest(scroll, count) {
+  scroll.off = 0;
+  scroll.seenCount = count;
+}
+
 // Always 24-hour, whatever the system locale says.
 const clock = (value) => {
   const date = new Date(value);
@@ -563,6 +609,7 @@ export default class TStackReviews extends View {
     this.agents = {};
     this.context = new Map(); // conversation_id -> { space, tab, spaceName, tabName }
     this.selected = null;
+    this.scroll = newScroll(); // the open conversation's scroll position
     this.expanded = new Set();
     this.status = "Loading local review log…";
     this.loading = false;
@@ -767,7 +814,7 @@ export default class TStackReviews extends View {
     return v_flex().w_full().gap(5).px(14).py(11).cursor_pointer()
       .when(separated, (el) => el.border_b(1).border_color(t.border))
       .hover((el) => el.bg(t.raised))
-      .on_click((_event, cx) => { this.selected = task.id; cx.notify(); })
+      .on_click((_event, cx) => { this.selected = task.id; this.scroll.seenFor = null; cx.notify(); })
       .child(h_flex().w_full().gap(10).items_start()
         .child(div().flex_1().min_w(0).max_h(36).overflow_hidden().font_semibold().text_size(13).text_color(t.foreground).child(task.title))
         .child(div().text_size(10.5).text_color(t.dim).child(clock(task.last.created_at))))
@@ -794,7 +841,7 @@ export default class TStackReviews extends View {
       const next = entries[index + 1];
       return [this.taskRow(entry.task, t, Boolean(next && !next.day))];
     });
-    return v_flex().flex_1().min_h(0).min_w(0).overflow_y_scroll()
+    return v_flex().id("review-tasks").flex_1().min_h(0).min_w(0).overflow_y_scroll()
       .when(rows.length > 0, (el) => el.children(rows))
       .when(Boolean(this.status), (el) => el.child(div().w_full().px(14).py(14).text_size(13).text_color(t.muted).child(this.status)));
   }
@@ -849,12 +896,13 @@ export default class TStackReviews extends View {
       }
       rows.push(this.bubble(task, message, t, live.has(message.source_session)));
     }
+    const unseen = scrollSeen(this.scroll, task.id, task.messages.length);
     const meta = [where ? `${where.spaceName} › ${where.tabName}` : null, `${task.repo} @ ${task.head.slice(0, 7)}`].filter(Boolean).join("  ·  ");
     return v_flex().flex_1().min_h(0).min_w(0).child(
       // No bottom border: the first round divider right below already separates the header from the chat.
       v_flex().w_full().gap(7).px(14).pt(10).pb(11)
         .child(div().text_size(11.5).text_color(t.accent).cursor_pointer()
-          .on_click((_event, cx) => { this.selected = null; cx.notify(); }).child("← Tasks"))
+          .on_click((_event, cx) => { this.selected = null; this.scroll.seenFor = null; cx.notify(); }).child("← Tasks"))
         .child(div().w_full().font_semibold().text_size(14).text_color(t.foreground).child(task.title))
         .child(h_flex().w_full().flex_wrap().gap_x(12).gap_y(5)
           .children(task.agents.map((identity) => h_flex().gap(5).items_center().tooltip(identity.full || identity.name)
@@ -865,7 +913,28 @@ export default class TStackReviews extends View {
           .when(Boolean(task.status.label), (el) => el.child(this.statusChip(task.status, t)))
           .when(Boolean(where), (el) => el.child(div().text_size(10.5).text_color(t.accent).cursor_pointer()
             .on_click(() => run("tab.select", { id: where.tab })).child("Go to tab ↗")))))
-      .child(v_flex().flex_1().min_h(0).min_w(0).overflow_y_scroll().gap(10).py(12).children(rows));
+      .child(this.conversationScroll(rows, unseen, task.messages.length, t));
+  }
+
+  // The messages, anchored to the bottom and moved by `scroll.off` (the same approach as the Chat mod). A short
+  // conversation sits at the top; one that overflows opens at, and follows, the newest message.
+  conversationScroll(rows, unseen, count, t) {
+    const { scroll } = this;
+    const fits = scroll.contentH <= scroll.viewH;
+    const content = v_flex().id("review-content").absolute().left(0).right(0).gap(10).py(12)
+      .on_size_change((size, cx) => { scrollContent(scroll, size.height); cx.notify(); })
+      .children(rows);
+    const view = div().id("review-scroll").relative().flex_1().min_h(0).min_w(0).overflow_hidden()
+      .on_size_change((size, cx) => { scrollView(scroll, size.height); cx.notify(); })
+      .on_scroll_wheel((event, cx) => { scrollWheel(scroll, event.delta.y); cx.notify(); })
+      .child(fits ? content.top(0) : content.bottom(-scroll.off));
+    if (unseen > 0 && scroll.off > 0) {
+      view.child(div().id("review-latest").absolute().bottom(12).right(16).px(12).py(6).rounded(14).cursor_pointer()
+        .bg(t.raised).border(1).border_color(t.accent).text_size(12).font_semibold().text_color(t.accent)
+        .on_click((_event, cx) => { scrollLatest(scroll, count); cx.notify(); })
+        .child(`↓ ${unseen} new message${unseen === 1 ? "" : "s"}`));
+    }
+    return view;
   }
 
   render() {
@@ -884,4 +953,4 @@ export default class TStackReviews extends View {
   }
 }
 
-export { freshLog, ingest, utf8Len, parseLog, tasks, receipt, prettify, dated, summarize, safeResume, identityOf, identityFrom, normalizeModel, statusOf };
+export { newScroll, scrollWheel, scrollContent, scrollView, scrollSeen, scrollLatest, freshLog, ingest, utf8Len, parseLog, tasks, receipt, prettify, dated, summarize, safeResume, identityOf, identityFrom, normalizeModel, statusOf };
