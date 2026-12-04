@@ -98,11 +98,11 @@ function scrollView(scroll, height) {
   scrollClamp(scroll);
 }
 
-// Called while drawing a conversation with the event IDs of its messages: a different task starts at the bottom with
+// Called while drawing a conversation with the bubble keys of its messages: a different task starts at the bottom with
 // nothing unseen; at the bottom everything counts as seen. Returns how many messages arrived while the reader was
 // further up. They are counted by identity, not by number: the panel keeps only the last LIMIT_MESSAGES records across all
 // tasks, so a full window can swap an old message for a new one without the count ever changing.
-function scrollSeen(scroll, taskId, ids) {
+function scrollSeen(scroll, taskId, ids) { // `ids`: stable bubble identities (`bubble_key`), not the first copy's event_id
   if (scroll.seenFor !== taskId) Object.assign(scroll, { off: 0, contentH: 0, seenFor: taskId, seen: new Set(ids) });
   if (scroll.off === 0) scroll.seen = new Set(ids);
   return ids.filter((id) => !scroll.seen.has(id)).length;
@@ -130,7 +130,9 @@ function conversationMessages(messages) {
       message.conversation_id, message.round, message.head_sha,
       message.source_session, message.direction, identity,
     ]);
-    if (!bubbles.has(key)) bubbles.set(key, { ...message, copies: [] });
+    // `bubble_key` is the bubble's identity. Its `event_id` is only the first retained copy's, and that copy can roll out of
+    // the 400-record window while the others stay.
+    if (!bubbles.has(key)) bubbles.set(key, { ...message, copies: [], bubble_key: key });
     bubbles.get(key).copies.push(message);
   }
   return [...bubbles.values()];
@@ -898,7 +900,7 @@ export default class TStackReviews extends View {
       }
       rows.push(this.bubble(task, message, t, live.has(message.source_session)));
     }
-    const messageIds = task.messages.map((message) => message.event_id);
+    const messageIds = task.messages.map((message) => message.bubble_key);
     const unseen = scrollSeen(this.scroll, task.id, messageIds);
     const meta = [where ? `${where.spaceName} › ${where.tabName}` : null, `${task.repo} @ ${task.head.slice(0, 7)}`].filter(Boolean).join("  ·  ");
     return v_flex().flex_1().min_h(0).min_w(0).child(
