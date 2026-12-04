@@ -194,7 +194,7 @@ def is_review_tool(title, raw=None):
 # unknown shape of request) is rejected, never guessed at.
 NUMBER, SIGNED, ANY = re.compile(r"\d+"), re.compile(r"[+-]?\d+"), re.compile(r".*", re.S)
 # Shells the executor trusts as a wrapper, by exact path: a name alone (or a path in the snapshot) could be any program.
-TRUSTED_SHELLS = {f"{folder}/{name}" for folder in ("/bin", "/usr/bin") for name in ("bash", "sh", "zsh", "dash")}
+TRUSTED_SHELLS = {f"{folder}/{name}" for folder in ("/bin", "/usr/bin") for name in ("bash", "sh", "dash")}  # not zsh: it expands `=cmd`, `=(...)` and more
 SED_SCRIPT = re.compile(r"\d+(?:,(?:\d+|\$))?p")
 RG_BOOL = {"--files", "--hidden", "--no-heading", "--heading", "--no-line-number", "--line-number", "--ignore-case", "--files-with-matches",
            "--files-without-match", "--count", "--word-regexp", "--fixed-strings", "--case-sensitive", "--smart-case", "--invert-match",
@@ -228,7 +228,7 @@ SAFE_PROGRAMS = set(PROGRAMS) | {"find", "sed"}
 def split_command(text):
     """The words of each simple command in `text`, or None when it uses anything but words, quotes and `|`, `;`, `&&`.
 
-    Quotes keep their text literal; `$`, backticks, backslashes, redirects, `&`, parentheses, braces, `#`, `~` at the start
+    Quotes keep their text literal; `$`, backticks, backslashes, redirects, `&`, parentheses, braces, `#`, `~`, `=` at the start
     of a word, newlines and unquoted wildcards (`*`, `?`, `[`, `]`: the shell would expand them into words nobody checked)
     are refused."""
     commands, words, buf, started, quote, i, size = [], [], [], False, None, 0, len(text)
@@ -263,7 +263,7 @@ def split_command(text):
             commands.append(words)
             words, separated = [], True
             i += 1 if c == "&" else 0
-        elif c in "$`\\<>&(){}#\n\r\0*?[]" or (c == "~" and not started):
+        elif c in "$`\\<>&(){}#\n\r\0*?[]~" or (c == "=" and not started):  # `=word` expands to a path in zsh
             return None
         else:
             buf.append(c)

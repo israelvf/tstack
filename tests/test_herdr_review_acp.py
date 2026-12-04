@@ -100,6 +100,12 @@ class PolicyTests(unittest.TestCase):
         for command in ("find . -name '*.py'", 'find . -name "*.py"', "rg -g '*.md' --files", "rg 'a[0-9]?' scripts"):
             self.assertEqual(self.shell(command), "a", command)
 
+    def test_word_expansions_of_other_shells_are_rejected(self):  # R3-F1
+        for command in ("cat =bash", "cat =(ls)", "cat a =bash", "ls ~", "cat a=~/x", "cat x~", "cat =ls | head"):
+            self.assertEqual(self.shell(command), "r", command)
+        for command in ("rg --regexp=foo scripts", "rg -g=foo --files", "rg '=bash' scripts", "cat 'a=b'", "rg 'a~b' scripts"):
+            self.assertEqual(self.shell(command), "a", command)
+
     def test_the_first_operand_of_rg_and_grep_is_the_pattern(self):
         for command in ("rg 'foo/../bar' scripts", "grep -rn '/etc/passwd' .", "rg -e foo scripts", "rg --regexp=foo scripts", "rg --files scripts"):
             self.assertEqual(self.shell(command), "a", command)
@@ -133,7 +139,9 @@ class PolicyTests(unittest.TestCase):
     def test_only_trusted_shell_paths_are_unwrapped(self):  # R2-F2
         for shell in ("./sh", "sh", "bash", "/tmp/bash", "/home/x/snap/sh", "/bin/../tmp/sh", "/usr/local/bin/bash"):
             self.assertEqual(self.shell("", {"command": [shell, "-c", "cat a.py"]}), "r", shell)
-        for shell in ("/bin/bash", "/bin/sh", "/usr/bin/bash", "/usr/bin/zsh"):
+        for shell in ("/bin/zsh", "/usr/bin/zsh"):  # R3-F1: zsh has expansions the parser does not model
+            self.assertEqual(self.shell("", {"command": [shell, "-c", "cat a.py"]}), "r", shell)
+        for shell in ("/bin/bash", "/bin/sh", "/usr/bin/bash", "/usr/bin/dash"):
             self.assertEqual(self.shell("", {"command": [shell, "-lc", "cat a.py"]}), "a", shell)
 
     def test_request_handling_keeps_what_the_policy_must_see(self):  # R2-F3 at the ACP layer
