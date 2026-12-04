@@ -193,7 +193,8 @@ def is_review_tool(title, raw=None):
 # and its file operands must stay inside the snapshot; anything else (an unknown option, an unquoted wildcard, an
 # unknown shape of request) is rejected, never guessed at.
 NUMBER, SIGNED, ANY = re.compile(r"\d+"), re.compile(r"[+-]?\d+"), re.compile(r".*", re.S)
-SHELL_NAMES = {"bash", "sh", "zsh", "dash"}
+# Shells the executor trusts as a wrapper, by exact path: a name alone (or a path in the snapshot) could be any program.
+TRUSTED_SHELLS = {f"{folder}/{name}" for folder in ("/bin", "/usr/bin") for name in ("bash", "sh", "zsh", "dash")}
 SED_SCRIPT = re.compile(r"\d+(?:,(?:\d+|\$))?p")
 RG_BOOL = {"--files", "--hidden", "--no-heading", "--heading", "--no-line-number", "--line-number", "--ignore-case", "--files-with-matches",
            "--files-without-match", "--count", "--word-regexp", "--fixed-strings", "--case-sensitive", "--smart-case", "--invert-match",
@@ -380,11 +381,17 @@ def read_command_ok(text, root):
 COMMAND_KEYS = ("command", "CommandLine")  # Claude and OpenCode send `command`; Antigravity sends `CommandLine`
 
 
+def pick_raw(current, earlier):
+    """The structured input of a tool call: the newest one, but an absent or empty update keeps what was known before.
+    Any other value, falsy or not, is kept as it is so the policy can refuse it."""
+    return earlier if (current is None or current == {}) and earlier is not None else current
+
+
 def command_of(title, raw):
     """The shell text a request is about, or None when it cannot be read with certainty.
 
     The structured command is the only source when there is one (a malformed one, or two that disagree, is refused);
-    the title is used only when the request carries no structured input at all."""
+    the title is used only when the request carries no structured input at all (None or an empty object)."""
     if isinstance(raw, dict) and raw:
         found = []
         for key in COMMAND_KEYS:
@@ -392,7 +399,7 @@ def command_of(title, raw):
                 continue
             command = raw[key]
             if isinstance(command, list) and command and all(isinstance(part, str) for part in command):
-                if len(command) == 3 and os.path.basename(command[0]) in SHELL_NAMES and command[1] in ("-c", "-lc"):
+                if len(command) == 3 and command[0] in TRUSTED_SHELLS and command[1] in ("-c", "-lc"):
                     command = command[2]
                 else:
                     command = " ".join(shlex.quote(part) for part in command)
@@ -400,9 +407,9 @@ def command_of(title, raw):
                 return None
             found.append(command)
         return found[0] if len(set(found)) == 1 else None
-    if raw:
-        return None
-    return (title or "").strip().strip("`")
+    if raw is None or raw == {}:
+        return (title or "").strip()  # kept as written: a backtick in it is a substitution and is refused
+    return None  # any other shape, empty or not, is not understood
 
 
 def decide_permission(title, kind, options, raw=None, root=None):
@@ -718,15 +725,15 @@ class Client:
         if method == "session/update":
             update = message["params"]["update"]
             self.events.append(update)
-            if update.get("sessionUpdate") in ("tool_call", "tool_call_update") and (update.get("title") or update.get("rawInput")):
+            if update.get("sessionUpdate") in ("tool_call", "tool_call_update") and (update.get("title") or update.get("rawInput") is not None):
                 known = self.titles.get(update.get("toolCallId"), ("", None))
-                self.titles[update.get("toolCallId")] = (update.get("title") or known[0], update.get("rawInput") or known[1])
+                self.titles[update.get("toolCallId")] = (update.get("title") or known[0], pick_raw(update.get("rawInput"), known[1]))
         elif method == "session/request_permission":
             params = message["params"]
             tool = params.get("toolCall", {})
             known = self.titles.get(tool.get("toolCallId"), ("", None))
             title = tool.get("title") or known[0]
-            raw = tool.get("rawInput") or known[1]
+            raw = pick_raw(tool.get("rawInput"), known[1])
             chosen, ours = decide_permission(title, tool.get("kind") or "other", params.get("options", []), raw, self.cwd)
             self.permissions.append({"call_id": tool.get("toolCallId"), "title": title.strip()[:80], "kind": tool.get("kind"), "ours": ours,
                                      "command": (command_of(title, raw) or "")[:120] if tool.get("kind") == "execute" else None,

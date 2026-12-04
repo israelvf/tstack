@@ -125,7 +125,48 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(acp.decide_permission("cat a.py", "execute", self.OPTIONS, {"CommandLine": 5}, self.ROOT)[0]["optionId"], "r")
         self.assertEqual(acp.decide_permission("cat a.py", "execute", self.OPTIONS, None, self.ROOT)[0]["optionId"], "a")
         self.assertEqual(acp.decide_permission("cat a.py", "execute", self.OPTIONS, {}, self.ROOT)[0]["optionId"], "a")
-        self.assertEqual(acp.decide_permission("`cat a.py`", "execute", self.OPTIONS, None, self.ROOT)[0]["optionId"], "a")
+        for raw in ([], False, 0, "", ()):  # R2-F3: falsy but not "absent"
+            self.assertEqual(acp.decide_permission("cat a.py", "execute", self.OPTIONS, raw, self.ROOT)[0]["optionId"], "r", repr(raw))
+        for title in ("`cat payload`", "cat `id`", "cat $(id)"):  # R2-F1: a substitution is not a read
+            self.assertEqual(acp.decide_permission(title, "execute", self.OPTIONS, None, self.ROOT)[0]["optionId"], "r", title)
+
+    def test_only_trusted_shell_paths_are_unwrapped(self):  # R2-F2
+        for shell in ("./sh", "sh", "bash", "/tmp/bash", "/home/x/snap/sh", "/bin/../tmp/sh", "/usr/local/bin/bash"):
+            self.assertEqual(self.shell("", {"command": [shell, "-c", "cat a.py"]}), "r", shell)
+        for shell in ("/bin/bash", "/bin/sh", "/usr/bin/bash", "/usr/bin/zsh"):
+            self.assertEqual(self.shell("", {"command": [shell, "-lc", "cat a.py"]}), "a", shell)
+
+    def test_request_handling_keeps_what_the_policy_must_see(self):  # R2-F3 at the ACP layer
+        class Recorder:
+            def __init__(self):
+                self.sent = []
+
+            def send(self, message):
+                self.sent.append(message)
+
+        def ask(known_raw, request_raw, title="cat a.py"):
+            client = object.__new__(acp.Client)
+            client.cwd, client.events, client.permissions, client.titles = self.ROOT, [], [], {"c1": (title, known_raw)}
+            recorder = Recorder()
+            client.send = recorder.send
+            tool = {"toolCallId": "c1", "kind": "execute"}
+            if request_raw is not acp.Client:
+                tool["rawInput"] = request_raw
+            client.handle({"method": "session/request_permission", "id": 1, "params": {"toolCall": tool, "options": self.OPTIONS}})
+            return recorder.sent[0]["result"]["outcome"]["optionId"]
+
+        absent = acp.Client  # marker: no rawInput key at all
+        self.assertEqual(ask(None, absent), "a")
+        self.assertEqual(ask({"command": "rm x"}, absent), "r")  # an earlier structured command wins over the title
+        self.assertEqual(ask({"command": "ls"}, {}), "a")  # an empty update keeps the earlier input
+        for falsy in ([], False, 0, ""):
+            self.assertEqual(ask({"command": "ls"}, falsy), "r", repr(falsy))  # kept, then refused
+            self.assertEqual(ask(None, falsy), "r", repr(falsy))
+        update = object.__new__(acp.Client)
+        update.events, update.titles = [], {}
+        update.handle({"method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "toolCallId": "c2", "rawInput": []}}})
+        self.assertEqual(update.titles["c2"][1], [])
+
 
     def test_shell_reads_only_count_for_execute(self):
         self.assertEqual(acp.decide_permission("cat a.py", "edit", self.OPTIONS, {"command": "cat a.py"}, self.ROOT)[0]["optionId"], "r")
