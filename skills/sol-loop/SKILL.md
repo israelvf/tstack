@@ -94,8 +94,8 @@ do not repeat or contradict it):
   glance; otherwise the changed file list plus the diff of the risky parts). The reviewer cannot
   run `git diff`.
 - Give evidence as plain text: commands you ran and their short results, not raw output.
-- If a member answers that it could not read files, or ends without a review after a refused
-  action, suspect the brief first: fix the wording and run that member again as a new round
+- If Sol answers that it could not read files, or ends without a review after a refused
+  action, suspect the brief first: fix the wording and run Sol again as a new round
   before treating it as unavailable.
 
 ## 3. Read the result

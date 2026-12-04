@@ -129,12 +129,45 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(acp.decide_permission("cat a.py", "execute", self.OPTIONS, {**antigravity, "CommandLine": "rm x"}, self.ROOT)[0]["optionId"], "r")
         self.assertEqual(acp.decide_permission("cat a.py", "execute", self.OPTIONS, {**antigravity, "command": "ls"}, self.ROOT)[0]["optionId"], "r")  # two sources that disagree
         self.assertEqual(acp.decide_permission("cat a.py", "execute", self.OPTIONS, {"CommandLine": 5}, self.ROOT)[0]["optionId"], "r")
-        self.assertEqual(acp.decide_permission("cat a.py", "execute", self.OPTIONS, None, self.ROOT)[0]["optionId"], "a")
-        self.assertEqual(acp.decide_permission("cat a.py", "execute", self.OPTIONS, {}, self.ROOT)[0]["optionId"], "a")
+        for raw in (None, {}):  # no structured input: the title is display text and never authorizes a command
+            for title in ("cat a.py", "`cat a.py`"):
+                self.assertEqual(acp.decide_permission(title, "execute", self.OPTIONS, raw, self.ROOT)[0]["optionId"], "r", (title, raw))
         for raw in ([], False, 0, "", ()):  # R2-F3: falsy but not "absent"
             self.assertEqual(acp.decide_permission("cat a.py", "execute", self.OPTIONS, raw, self.ROOT)[0]["optionId"], "r", repr(raw))
-        for title in ("`cat payload`", "cat `id`", "cat $(id)"):  # R2-F1: a substitution is not a read
+        for title in ("`cat payload`", "cat `id`", "cat $(id)"):  # a substitution is not a read
             self.assertEqual(acp.decide_permission(title, "execute", self.OPTIONS, None, self.ROOT)[0]["optionId"], "r", title)
+
+    def test_a_request_that_moves_the_working_directory_is_refused(self):  # council: cwd / workdir
+        for key in ("cwd", "Cwd", "workdir", "workingDirectory", "working_directory"):
+            for folder in ("/", "/etc", "/home/x", "..", "../x", "/home/x/snap/../other", "~", "-x", "", 5, None, ["/home/x/snap"]):
+                raw = {"command": "cat a.py", key: folder}
+                self.assertEqual(self.shell("", raw), "r", (key, folder))
+            for folder in ("/home/x/snap", "/home/x/snap/scripts", "scripts", "."):
+                self.assertEqual(self.shell("", {"command": "cat a.py", key: folder}), "a", (key, folder))
+
+    def test_unknown_request_fields_are_refused_and_harmless_ones_are_not(self):  # council
+        for extra in ({"env": {"PATH": "/tmp"}}, {"shell": "/tmp/sh"}, {"stdin": "x"}, {"directory": "/etc"}, {"path": "/etc"}, {"newField": 1}):
+            self.assertEqual(self.shell("", {"command": "cat a.py", **extra}), "r", extra)
+        harmless = {"description": "read", "timeout": 5000, "run_in_background": False, "WaitMsBeforeAsync": 500, "toolSummary": "x",
+                    "SafeToAutoRun": True, "Blocking": True}
+        self.assertEqual(self.shell("", {"command": "cat a.py", **harmless}), "a")
+
+    def test_the_check_compares_the_answer_with_the_policys_own_verdict(self):  # council: it was circular
+        base = {"answered": "allow_once", "ours": False, "kind": "execute", "shell_read": True}
+        self.assertTrue(acp.within_policy(base))
+        self.assertFalse(acp.within_policy({**base, "shell_read": False}))  # allowed although the policy says no
+        self.assertTrue(acp.within_policy({**base, "answered": "reject_once", "shell_read": False}))
+        self.assertTrue(acp.within_policy({**base, "kind": "read", "shell_read": False}))
+        self.assertTrue(acp.within_policy({**base, "ours": True, "shell_read": False}))
+
+    def test_the_record_keeps_the_policys_verdict_apart_from_the_answer(self):
+        client = object.__new__(acp.Client)
+        client.cwd, client.events, client.permissions, client.titles = self.ROOT, [], [], {}
+        client.send = lambda message: None
+        for raw in ({"command": "cat a.py"}, {"command": "rm x"}):
+            client.handle({"method": "session/request_permission", "id": 1, "params": {
+                "toolCall": {"toolCallId": "c", "kind": "execute", "title": "t", "rawInput": raw}, "options": self.OPTIONS}})
+        self.assertEqual([(p["shell_read"], p["answered"]) for p in client.permissions], [(True, "allow_once"), (False, "reject_once")])
 
     def test_only_trusted_shell_paths_are_unwrapped(self):  # R2-F2
         for shell in ("./sh", "sh", "bash", "/tmp/bash", "/home/x/snap/sh", "/bin/../tmp/sh", "/usr/local/bin/bash"):
@@ -164,7 +197,7 @@ class PolicyTests(unittest.TestCase):
             return recorder.sent[0]["result"]["outcome"]["optionId"]
 
         absent = acp.Client  # marker: no rawInput key at all
-        self.assertEqual(ask(None, absent), "a")
+        self.assertEqual(ask(None, absent), "r")  # the title alone never authorizes a command
         self.assertEqual(ask({"command": "rm x"}, absent), "r")  # an earlier structured command wins over the title
         self.assertEqual(ask({"command": "ls"}, {}), "a")  # an empty update keeps the earlier input
         for falsy in ([], False, 0, ""):
