@@ -86,12 +86,46 @@ class PolicyTests(unittest.TestCase):
                         "file -C x", "cat (a)", "echo hi > pwned2.txt", "ls; rm x"):
             self.assertEqual(self.shell(command), "r", repr(command))
 
+    def test_options_that_read_other_files_or_run_programs_are_rejected(self):  # F1
+        for command in ("grep -f/etc/passwd scripts/x.py", "grep -f patterns x", "grep --file=/etc/passwd x", "file -f list", "file --files-from=x",
+                        "rg -f /etc/passwd x", "rg --files-from list", "rg --ignore-file=/etc/x foo", "grep --exclude-from=x foo .",
+                        "find . -newer /etc/passwd", "find . -fprint out", "find . -name x -exec id", "find /etc -name x", "find . -name",
+                        "head -n x f", "head -c f", "tail --follow f", "cat -- f", "ls --color=always", "ls -/etc", "wc --files0-from=x",
+                        "nl -bx f", "stat -c %n f", "sed -n 1p -e x f", "rg -A x foo", "grep -e", "rg --glob", "cat -f"):
+            self.assertEqual(self.shell(command), "r", command)
+
+    def test_unquoted_wildcards_are_rejected_because_the_shell_would_expand_them(self):  # F2
+        for command in ("sed -n 1p *", "ls *.py", "cat ?", "cat [a-z]", "cat a/*/b", "rg foo scripts/*.py", "find . -name *.py"):
+            self.assertEqual(self.shell(command), "r", command)
+        for command in ("find . -name '*.py'", 'find . -name "*.py"', "rg -g '*.md' --files", "rg 'a[0-9]?' scripts"):
+            self.assertEqual(self.shell(command), "a", command)
+
+    def test_the_first_operand_of_rg_and_grep_is_the_pattern(self):
+        for command in ("rg 'foo/../bar' scripts", "grep -rn '/etc/passwd' .", "rg -e foo scripts", "rg --regexp=foo scripts", "rg --files scripts"):
+            self.assertEqual(self.shell(command), "a", command)
+        for command in ("rg foo /etc", "rg -e foo /etc", "grep -r foo ..", "rg foo -- x", "grep foo ~/x"):
+            self.assertEqual(self.shell(command), "r", command)
+
     def test_a_shell_wrapper_is_read_through_and_unknown_shapes_are_refused(self):
         self.assertEqual(self.shell("", {"command": ["/bin/bash", "-lc", "ls -la"]}), "a")
         self.assertEqual(self.shell("", {"command": ["/bin/bash", "-lc", "ls -la; rm x"]}), "r")
         self.assertEqual(self.shell("", {"command": ["cat", "a.py"]}), "a")
         self.assertEqual(self.shell("", {"cmd": "cat a.py"}), "r")  # no command field and no title: nothing to read
         self.assertEqual(acp.decide_permission("cat a.py", "execute", self.OPTIONS, None, None)[0]["optionId"], "r")  # no root
+
+    def test_a_safe_looking_title_never_covers_an_unreadable_structured_request(self):  # F3
+        for raw in ({"cmd": "rm x"}, {"command": ["cat", 7]}, {"command": None}, {"command": []}, {"command": 5}, {"command": "rm x"},
+                    {"command": ["rm", "x"]}, ["cat", "a.py"], "cat a.py"):
+            chosen = acp.decide_permission("cat a.py", "execute", self.OPTIONS, raw, self.ROOT)[0]["optionId"]
+            self.assertEqual(chosen, "r", raw)
+        antigravity = {"CommandLine": "grep -n x scripts/a.py", "WaitMsBeforeAsync": 500, "toolSummary": "search"}
+        self.assertEqual(acp.decide_permission("whatever", "execute", self.OPTIONS, antigravity, self.ROOT)[0]["optionId"], "a")
+        self.assertEqual(acp.decide_permission("cat a.py", "execute", self.OPTIONS, {**antigravity, "CommandLine": "rm x"}, self.ROOT)[0]["optionId"], "r")
+        self.assertEqual(acp.decide_permission("cat a.py", "execute", self.OPTIONS, {**antigravity, "command": "ls"}, self.ROOT)[0]["optionId"], "r")  # two sources that disagree
+        self.assertEqual(acp.decide_permission("cat a.py", "execute", self.OPTIONS, {"CommandLine": 5}, self.ROOT)[0]["optionId"], "r")
+        self.assertEqual(acp.decide_permission("cat a.py", "execute", self.OPTIONS, None, self.ROOT)[0]["optionId"], "a")
+        self.assertEqual(acp.decide_permission("cat a.py", "execute", self.OPTIONS, {}, self.ROOT)[0]["optionId"], "a")
+        self.assertEqual(acp.decide_permission("`cat a.py`", "execute", self.OPTIONS, None, self.ROOT)[0]["optionId"], "a")
 
     def test_shell_reads_only_count_for_execute(self):
         self.assertEqual(acp.decide_permission("cat a.py", "edit", self.OPTIONS, {"command": "cat a.py"}, self.ROOT)[0]["optionId"], "r")

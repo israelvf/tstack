@@ -189,19 +189,47 @@ def is_review_tool(title, raw=None):
     return (title or "").strip() in OUR_TITLES or (isinstance(raw, dict) and raw.get("server") == MCP_NAME and raw.get("tool") == REVIEW_TOOL)
 
 
-# Shell reads a reviewer may run. Not a sandbox: the text is parsed, and anything that is not plainly one of these
-# programs reading inside the snapshot is rejected, so an unknown shape of request is refused, never guessed at.
-SAFE_PROGRAMS = {"cat", "head", "tail", "nl", "wc", "ls", "stat", "file", "find", "rg", "grep", "sed", "pwd"}
-FIND_BLOCKED = {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"}
-FOLLOW_FLAGS = {"-f", "-F", "--follow"}
-SED_SCRIPT = re.compile(r"\d+(?:,(?:\d+|\$))?p")
+# Shell reads a reviewer may run. Not a sandbox: the text is parsed, each program may use only the options listed for it
+# and its file operands must stay inside the snapshot; anything else (an unknown option, an unquoted wildcard, an
+# unknown shape of request) is rejected, never guessed at.
+NUMBER, SIGNED, ANY = re.compile(r"\d+"), re.compile(r"[+-]?\d+"), re.compile(r".*", re.S)
 SHELL_NAMES = {"bash", "sh", "zsh", "dash"}
+SED_SCRIPT = re.compile(r"\d+(?:,(?:\d+|\$))?p")
+RG_BOOL = {"--files", "--hidden", "--no-heading", "--heading", "--no-line-number", "--line-number", "--ignore-case", "--files-with-matches",
+           "--files-without-match", "--count", "--word-regexp", "--fixed-strings", "--case-sensitive", "--smart-case", "--invert-match",
+           "--only-matching", "--with-filename", "--no-filename", "--no-ignore", "--multiline", "--pcre2"}
+RG_VALUE = {"--glob": ANY, "--iglob": ANY, "--type": ANY, "--type-not": ANY, "--regexp": ANY, "--max-count": NUMBER,
+            "--context": NUMBER, "--after-context": NUMBER, "--before-context": NUMBER, "--max-depth": NUMBER}
+# program -> (boolean short letters, short options with a value, boolean long options, long options with a value, pattern first)
+PROGRAMS = {
+    "cat": ("nbsAETv", {}, {"--number", "--number-nonblank", "--squeeze-blank", "--show-all", "--show-ends", "--show-tabs"}, {}, False),
+    "head": ("qv", {"n": SIGNED, "c": SIGNED}, set(), {}, False),
+    "tail": ("qv", {"n": SIGNED, "c": SIGNED}, set(), {}, False),
+    "nl": ("", {"b": re.compile(r"[atn]")}, set(), {}, False),
+    "wc": ("lwcmL", {}, set(), {}, False),
+    "ls": ("aAlhRtrSF1dpkins", {}, set(), {}, False),
+    "stat": ("", {}, set(), {}, False),
+    "file": ("bi", {}, set(), {}, False),
+    "pwd": ("", {}, set(), {}, False),
+    "rg": ("nilcwFsSvoHhNUPu", {"g": ANY, "t": ANY, "T": ANY, "A": NUMBER, "B": NUMBER, "C": NUMBER, "m": NUMBER, "e": ANY}, RG_BOOL, RG_VALUE, True),
+    "grep": ("nilcwFEvoHhrRsI", {"e": ANY, "A": NUMBER, "B": NUMBER, "C": NUMBER, "m": NUMBER},
+             {"--ignore-case", "--line-number", "--files-with-matches", "--count", "--word-regexp", "--fixed-strings", "--extended-regexp",
+              "--invert-match", "--only-matching", "--recursive", "--no-messages", "--with-filename", "--no-filename"},
+             {"--include": ANY, "--exclude": ANY, "--exclude-dir": ANY, "--regexp": ANY, "--max-count": NUMBER, "--context": NUMBER,
+              "--after-context": NUMBER, "--before-context": NUMBER}, True),
+}
+FIND_VALUE = {"-name": ANY, "-iname": ANY, "-path": ANY, "-ipath": ANY, "-type": re.compile(r"[fdlbcps](,[fdlbcps])*"),
+              "-maxdepth": NUMBER, "-mindepth": NUMBER, "-size": re.compile(r"[+-]?\d+[cwbkMG]?")}
+FIND_FLAG = {"-print", "-empty", "-o", "-a", "-not", "!"}
+SAFE_PROGRAMS = set(PROGRAMS) | {"find", "sed"}
 
 
 def split_command(text):
     """The words of each simple command in `text`, or None when it uses anything but words, quotes and `|`, `;`, `&&`.
 
-    Quotes keep their text literal; `$`, backticks, backslashes, redirects, `&`, parentheses, `#` and newlines are refused."""
+    Quotes keep their text literal; `$`, backticks, backslashes, redirects, `&`, parentheses, braces, `#`, `~` at the start
+    of a word, newlines and unquoted wildcards (`*`, `?`, `[`, `]`: the shell would expand them into words nobody checked)
+    are refused."""
     commands, words, buf, started, quote, i, size = [], [], [], False, None, 0, len(text)
     separated = False
     while i < size:
@@ -234,7 +262,7 @@ def split_command(text):
             commands.append(words)
             words, separated = [], True
             i += 1 if c == "&" else 0
-        elif c in "$`\\<>&(){}#\n\r\0" or (c == "~" and not started):
+        elif c in "$`\\<>&(){}#\n\r\0*?[]" or (c == "~" and not started):
             return None
         else:
             buf.append(c)
@@ -251,49 +279,129 @@ def split_command(text):
 
 
 def inside_root(argument, root):
-    """False for an argument that names something outside the snapshot (absolute, `..` or `~`)."""
-    value = argument.split("=", 1)[-1] if argument.startswith("-") else argument
-    if value.startswith("~") or ".." in value.split("/"):
+    """False for a file operand that names something outside the snapshot (absolute, `..`, `~`) or looks like an option."""
+    if argument.startswith("-") and argument != "-":
         return False
-    if value.startswith("/"):
-        real, base = os.path.realpath(value), os.path.realpath(root)
+    if argument.startswith("~") or ".." in argument.split("/"):
+        return False
+    if argument.startswith("/"):
+        real, base = os.path.realpath(argument), os.path.realpath(root)
         return real == base or real.startswith(base + os.sep)
     return True
 
 
+def parse_options(args, booleans, shorts, long_booleans, long_values, signed_number=False):
+    """(operands, pattern_given) for `args`, or None when an option is not in the lists. Values are checked, never paths."""
+    operands, pattern, i = [], False, 0
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if arg == "-" or not arg.startswith("-"):
+            operands.append(arg)
+        elif arg.startswith("--"):
+            name, equals, value = arg.partition("=")
+            if name in long_booleans and not equals:
+                continue
+            if name not in long_values:
+                return None
+            if not equals:
+                if i >= len(args):
+                    return None
+                value, i = args[i], i + 1
+            if not long_values[name].fullmatch(value):
+                return None
+            pattern = pattern or name == "--regexp"
+        elif signed_number and re.fullmatch(r"-\d+", arg):
+            continue
+        else:
+            for position, letter in enumerate(arg[1:], 1):
+                if letter in booleans:
+                    continue
+                if letter not in shorts:
+                    return None
+                value = arg[position + 1:]
+                if not value:
+                    if i >= len(args):
+                        return None
+                    value, i = args[i], i + 1
+                if not shorts[letter].fullmatch(value):
+                    return None
+                pattern = pattern or letter == "e"
+                break
+    return operands, pattern
+
+
+def find_ok(args, root):
+    """`find PATH... [-name PATTERN | -type T | ...]` with the predicates of FIND_VALUE and FIND_FLAG only."""
+    i = 0
+    while i < len(args) and not args[i].startswith("-") and args[i] != "!":
+        if not inside_root(args[i], root):
+            return False
+        i += 1
+    while i < len(args):
+        if args[i] in FIND_FLAG:
+            i += 1
+        elif args[i] in FIND_VALUE and i + 1 < len(args) and FIND_VALUE[args[i]].fullmatch(args[i + 1]):
+            i += 2
+        else:
+            return False
+    return True
+
+
 def read_command_ok(text, root):
-    """True when `text` is only reads of files inside `root`: the programs of SAFE_PROGRAMS, joined by `|`, `;` or `&&`."""
+    """True when `text` is only reads of files inside `root`: the programs of SAFE_PROGRAMS with their listed options,
+    joined by `|`, `;` or `&&`."""
     commands = split_command(text) if isinstance(text, str) else None
     if not commands or not root:
         return False
     for words in commands:
         program, args = words[0], words[1:]
-        if program not in SAFE_PROGRAMS or not all(inside_root(arg, root) for arg in args):
-            return False
-        if program == "find" and any(arg in FIND_BLOCKED for arg in args):
-            return False
-        if program in ("head", "tail") and any(arg in FOLLOW_FLAGS for arg in args):
-            return False
-        if program == "file" and any(arg in ("-C", "--compile") for arg in args):
-            return False
-        if program == "rg" and any(arg.startswith(("--pre", "--hostname-bin", "--search-zip")) or
-                                   (arg.startswith("-") and not arg.startswith("--") and "z" in arg) for arg in args):
-            return False
-        if program == "sed" and not (len(args) >= 3 and args[0] == "-n" and SED_SCRIPT.fullmatch(args[1])
-                                     and not any(arg.startswith("-") for arg in args[2:])):
+        if program == "find":
+            if not find_ok(args, root):
+                return False
+        elif program == "sed":
+            if not (len(args) >= 3 and args[0] == "-n" and SED_SCRIPT.fullmatch(args[1]) and all(inside_root(arg, root) for arg in args[2:])):
+                return False
+        elif program in PROGRAMS:
+            booleans, shorts, long_booleans, long_values, pattern_first = PROGRAMS[program]
+            parsed = parse_options(args, booleans, shorts, long_booleans, long_values, signed_number=program in ("head", "tail"))
+            if parsed is None:
+                return False
+            operands, pattern = parsed
+            if pattern_first and not pattern and "--files" not in args:
+                operands = operands[1:]  # the first operand is the search pattern, not a file
+            if not all(inside_root(operand, root) for operand in operands):
+                return False
+        else:
             return False
     return True
 
 
+COMMAND_KEYS = ("command", "CommandLine")  # Claude and OpenCode send `command`; Antigravity sends `CommandLine`
+
+
 def command_of(title, raw):
-    """The shell text a request is about: the structured command when there is one, else the title."""
-    command = raw.get("command") if isinstance(raw, dict) else None
-    if isinstance(command, list) and command and all(isinstance(part, str) for part in command):
-        if len(command) == 3 and os.path.basename(command[0]) in SHELL_NAMES and command[1] in ("-c", "-lc"):
-            return command[2]
-        return " ".join(shlex.quote(part) for part in command)
-    if isinstance(command, str):
-        return command
+    """The shell text a request is about, or None when it cannot be read with certainty.
+
+    The structured command is the only source when there is one (a malformed one, or two that disagree, is refused);
+    the title is used only when the request carries no structured input at all."""
+    if isinstance(raw, dict) and raw:
+        found = []
+        for key in COMMAND_KEYS:
+            if key not in raw:
+                continue
+            command = raw[key]
+            if isinstance(command, list) and command and all(isinstance(part, str) for part in command):
+                if len(command) == 3 and os.path.basename(command[0]) in SHELL_NAMES and command[1] in ("-c", "-lc"):
+                    command = command[2]
+                else:
+                    command = " ".join(shlex.quote(part) for part in command)
+            if not isinstance(command, str):
+                return None
+            found.append(command)
+        return found[0] if len(set(found)) == 1 else None
+    if raw:
+        return None
     return (title or "").strip().strip("`")
 
 
@@ -621,7 +729,8 @@ class Client:
             raw = tool.get("rawInput") or known[1]
             chosen, ours = decide_permission(title, tool.get("kind") or "other", params.get("options", []), raw, self.cwd)
             self.permissions.append({"call_id": tool.get("toolCallId"), "title": title.strip()[:80], "kind": tool.get("kind"), "ours": ours,
-                                     "command": command_of(title, raw)[:120] if tool.get("kind") == "execute" else None,
+                                     "command": (command_of(title, raw) or "")[:120] if tool.get("kind") == "execute" else None,
+                                     "raw_keys": sorted(raw) if isinstance(raw, dict) else None,
                                      "shell_read": tool.get("kind") == "execute" and not ours and bool(chosen) and chosen.get("kind") == "allow_once",
                                      "answered": chosen.get("kind") if chosen else "cancelled"})
             outcome = {"outcome": "selected", "optionId": chosen["optionId"]} if chosen else {"outcome": "cancelled"}
